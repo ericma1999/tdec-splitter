@@ -1,38 +1,144 @@
+#!/usr/bin/env python3
 import argparse
 import json
-import os
 import random
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Tuple, Union
 
 import numpy as np
-from datasets import Dataset, DatasetDict
+from datasets import Dataset, DatasetDict, Features, Sequence, Value
 from datasets.utils.logging import set_verbosity_warning
 from huggingface_hub import login
 from transformers import AutoTokenizer
 
 set_verbosity_warning()
 
+# -------------------------
+# Common schema for ALL splits
+# -------------------------
+COMMON_FEATURES = Features(
+    {
+        # TDEC-specific fields
+        "prefix_text": Value("string"),
+        "suffix_text": Value("string"),
+        "prefix_ids": Sequence(Value("int32")),
+        "suffix_ids": Sequence(Value("int32")),
+        "tdec_index": Value("int32"),
+        # Retain (WikiText) fields
+        "text": Value("string"),
+        "input_ids": Sequence(Value("int32")),
+        "n_tokens": Value("int32"),
+        # Shared
+        "source": Value("string"),
+    }
+)
 
-def load_tdec_arrays(prefix_path: Path, suffix_path: Path) -> Tuple[List, List]:
-    prefixes = np.load(prefix_path, allow_pickle=True)
-    suffixes = np.load(suffix_path, allow_pickle=True)
+
+def _forget_defaults_for_retain_fields():
+    return {"text": "", "input_ids": [], "n_tokens": 0}
+
+
+def _retain_defaults_for_forget_fields():
+    return {
+        "prefix_text": "",
+        "suffix_text": "",
+        "prefix_ids": [],
+        "suffix_ids": [],
+        "tdec_index": -1,
+    }
+
+
+# -------------------------
+# Streaming WikiText generator (picklable)
+# -------------------------
+def wikitext_chunker_fn(split="train", target_tokens_per_sample=200, max_samples=None):
+    """
+    Top-level generator function -> picklable by datasets.
+    Streams WikiText and yields fixed-size token chunks.
+    """
+    from datasets import load_dataset
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained("gpt2")
+    ds = load_dataset("wikitext", "wikitext-103-raw-v1", split=split, streaming=True)
+
+    buffer_ids: List[int] = []
+    emitted = 0
+    for row in ds:
+        txt = row.get("text", "")
+        if not txt or not txt.strip():
+            continue
+        ids = tok(txt, add_special_tokens=False).input_ids
+        if not ids:
+            continue
+        buffer_ids.extend(ids)
+
+        while len(buffer_ids) >= target_tokens_per_sample:
+            chunk_ids = buffer_ids[:target_tokens_per_sample]
+            del buffer_ids[:target_tokens_per_sample]
+            yield {
+                **_retain_defaults_for_forget_fields(),
+                "text": " ".join(
+                    tok.decode(chunk_ids, skip_special_tokens=True).split()
+                ),
+                "input_ids": [int(x) for x in chunk_ids],
+                "n_tokens": int(len(chunk_ids)),
+                "source": "wikitext103",
+            }
+            emitted += 1
+            if max_samples is not None and emitted >= max_samples:
+                return
+
+    if max_samples is None and buffer_ids:
+        yield {
+            **_retain_defaults_for_forget_fields(),
+            "text": " ".join(tok.decode(buffer_ids, skip_special_tokens=True).split()),
+            "input_ids": [int(x) for x in buffer_ids],
+            "n_tokens": int(len(buffer_ids)),
+            "source": "wikitext103",
+        }
+
+
+# -------------------------
+# TDEC helpers
+# -------------------------
+def load_tdec_arrays(
+    prefix_path: Path, suffix_path: Path
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Memory-map the TDEC arrays (no RAM blow-up). Returns np.memmap/ndarray; index lazily.
+    """
+    prefixes = np.load(prefix_path, allow_pickle=True, mmap_mode="r")
+    suffixes = np.load(suffix_path, allow_pickle=True, mmap_mode="r")
     if len(prefixes) != len(suffixes):
         raise ValueError("Prefix/suffix arrays have different lengths.")
-    return prefixes.tolist(), suffixes.tolist()
+    return prefixes, suffixes
+
+
+def _is_int_array(x: Union[list, tuple, np.ndarray]) -> bool:
+    if isinstance(x, (list, tuple)):
+        return len(x) == 0 or isinstance(x[0], (int, np.integer))
+    if isinstance(x, np.ndarray):
+        return x.dtype.kind in ("i", "u")  # int or uint
+    return False
 
 
 def as_text_and_ids(x, tok) -> Tuple[str, List[int]]:
-    """Accepts list[int] or bytes/str; returns (text, ids) in GPT-2 space."""
-    if isinstance(x, (list, tuple)) and (
-        len(x) == 0 or isinstance(x[0], (int, np.integer))
-    ):
-        ids = list(map(int, x))
+    """
+    Accepts np.ndarray/list[int] of token ids OR bytes/str of text.
+    Returns (text, ids) in GPT-2 space without exploding memory.
+    """
+    if _is_int_array(x):
+        if isinstance(x, np.ndarray):
+            ids = x.astype(np.int64).tolist()
+        else:
+            ids = list(map(int, x))
         text = tok.decode(ids, skip_special_tokens=True)
         return text, ids
-    # bytes -> str
+
     if isinstance(x, (bytes, bytearray)):
         x = x.decode("utf-8", errors="ignore")
+
     if not isinstance(x, str):
         x = str(x)
     ids = tok(x, add_special_tokens=False).input_ids
@@ -52,7 +158,7 @@ def make_forget_splits(
     disjoint: bool = True,
 ) -> List[List[int]]:
     """
-    Returns a list of index lists. If disjoint=True, splits are non-overlapping (as long as n_sets*k <= n_items).
+    Returns list of index lists. If disjoint=True, splits are non-overlapping (requires n_sets*k <= n_items).
     """
     rng = random.Random(seed)
     indices = list(range(n_items))
@@ -65,41 +171,17 @@ def make_forget_splits(
                 f"Need {needed} items for disjoint splits but only have {n_items}."
             )
         for i in range(n_sets):
-            forget_sets.append(indices[i * k : (i + 1) * k])
+            forget_sets.append(indices[i * k: (i + 1) * k])
     else:
         for _ in range(n_sets):
             forget_sets.append(rng.sample(indices, k))
     return forget_sets
 
 
-def chunk_wikitext(tok, target_tokens_per_sample=200, split="train", max_samples=None):
-    from datasets import load_dataset
-
-    ds = load_dataset("wikitext", "wikitext-103-raw-v1", split=split)
-    # Concatenate all text and tokenize once for efficiency
-    text_stream = "\n\n".join([x["text"] for x in ds if x["text"].strip()])
-    ids = tok(text_stream, add_special_tokens=False).input_ids
-    out = []
-    i = 0
-    while i < len(ids):
-        j = min(i + target_tokens_per_sample, len(ids))
-        chunk_ids = ids[i:j]
-        chunk_txt = tok.decode(chunk_ids, skip_special_tokens=True)
-        out.append(
-            {
-                "text": normalize_ws(chunk_txt),
-                "input_ids": chunk_ids,
-                "n_tokens": len(chunk_ids),
-                "source": "wikitext103",
-            }
-        )
-        i = j
-        if max_samples is not None and len(out) >= max_samples:
-            break
-    return out
-
-
-if __name__ == "__main__":
+# -------------------------
+# Main
+# -------------------------
+def main():
     ap = argparse.ArgumentParser()
     ap.add_argument(
         "--tdec-prefix", type=Path, required=True, help="Path to TDEC train_prefix.npy"
@@ -144,11 +226,11 @@ if __name__ == "__main__":
     if args.hf_token:
         login(token=args.hf_token)
 
-    tok = AutoTokenizer.from_pretrained("gpt2")  # matches TDEC/GPT-Neo space
+    tok = AutoTokenizer.from_pretrained("gpt2")  # GPT-Neo/TDEC tokenizer
     print("→ Loading TDEC arrays…")
     prefixes, suffixes = load_tdec_arrays(args.tdec_prefix, args.tdec_suffix)
     n = len(prefixes)
-    print(f"  Loaded {n} TDEC items.")
+    print(f"  Loaded {n} TDEC items (memmap).")
 
     print("→ Building forget splits…")
     forget_idx = make_forget_splits(
@@ -159,42 +241,73 @@ if __name__ == "__main__":
         disjoint=args.disjoint,
     )
 
-    # Convert selected forget items to dataset rows
     split_datasets = {}
+
+    # Forget splits (small → safe to materialize)
+    used_indices = set()
     for si, idxs in enumerate(forget_idx, start=1):
         rows = []
         for i in idxs:
+            used_indices.add(int(i))
             p_txt, p_ids = as_text_and_ids(prefixes[i], tok)
             s_txt, s_ids = as_text_and_ids(suffixes[i], tok)
-            rows.append(
-                {
-                    "prefix_text": normalize_ws(p_txt),
-                    "suffix_text": normalize_ws(s_txt),
-                    "prefix_ids": p_ids,
-                    "suffix_ids": s_ids,
-                    "tdec_index": int(i),
-                    "source": "tdec",
-                }
-            )
-        split_datasets[f"forget{si}"] = Dataset.from_list(rows)
+            row = {
+                "prefix_text": normalize_ws(p_txt),
+                "suffix_text": normalize_ws(s_txt),
+                "prefix_ids": [int(x) for x in p_ids],
+                "suffix_ids": [int(x) for x in s_ids],
+                "tdec_index": int(i),
+                "source": "tdec",
+                **_forget_defaults_for_retain_fields(),
+            }
+            rows.append(row)
+        ds_forget = Dataset.from_list(rows).cast(COMMON_FEATURES)
+        split_datasets[f"forget{si}"] = ds_forget
 
-    print("→ Building retain split from WikiText-103 (raw)…")
-    retain_rows = chunk_wikitext(
-        tok,
-        target_tokens_per_sample=args.retain_chunk_toks,
-        split="train",
-        max_samples=args.retain_target,
-    )
-    split_datasets["retain"] = Dataset.from_list(retain_rows)
+    # Validation = all remaining TDEC items not in any forget split
+    print("→ Building validation split from remaining TDEC items…")
+    val_rows = []
+    for i in range(n):
+        if i in used_indices:
+            continue
+        p_txt, p_ids = as_text_and_ids(prefixes[i], tok)
+        s_txt, s_ids = as_text_and_ids(suffixes[i], tok)
+        val_rows.append(
+            {
+                "prefix_text": normalize_ws(p_txt),
+                "suffix_text": normalize_ws(s_txt),
+                "prefix_ids": [int(x) for x in p_ids],
+                "suffix_ids": [int(x) for x in s_ids],
+                "tdec_index": int(i),
+                "source": "tdec",
+                **_forget_defaults_for_retain_fields(),
+            }
+        )
+    split_datasets["validation"] = Dataset.from_list(val_rows).cast(COMMON_FEATURES)
+    print(f"  Validation size: {len(val_rows)}")
+
+    print("→ Building retain split from WikiText-103 (raw) in streaming mode…")
+    split_datasets["retain"] = Dataset.from_generator(
+        wikitext_chunker_fn,
+        gen_kwargs={
+            "split": "train",
+            "target_tokens_per_sample": args.retain_chunk_toks,
+            "max_samples": args.retain_target,
+        },
+        features=COMMON_FEATURES,  # identical schema
+    ).cast(COMMON_FEATURES)
 
     dset = DatasetDict(split_datasets)
 
-    # Add basic dataset card metadata
+    # Push in small shards to keep RAM low
     dset.push_to_hub(
         args.repo_id,
         private=args.private,
         max_shard_size="50MB",
-        commit_message=f"Add 5 TDEC forget splits (k={args.forget_k}) + WikiText retain ({args.retain_target})",
+        commit_message=(
+            f"Add {args.forget_sets} TDEC forget splits (k={args.forget_k}) "
+            f"+ validation (leftover TDEC) + WikiText retain (~{args.retain_target})"
+        ),
     )
 
     # Save split indices for transparency/reproducibility
@@ -207,6 +320,10 @@ if __name__ == "__main__":
         "retain_target": args.retain_target,
         "retain_chunk_tokens": args.retain_chunk_toks,
         "forget_indices": forget_idx,
+        "validation_indices_summary": {
+            "count": n - len(used_indices),
+            "description": "All TDEC indices not included in any forget split.",
+        },
         "sources": {
             "tdec": "Training Data Extraction Challenge (Pile-derived, 50-token prefix/suffix)",
             "retain": "WikiText-103-raw-v1",
@@ -217,3 +334,7 @@ if __name__ == "__main__":
     meta_path.write_text(json.dumps(meta, indent=2))
     print(f"✓ Done. Metadata saved to {meta_path.resolve()}")
     print(f"✓ Pushed to: {args.repo_id}")
+
+
+if __name__ == "__main__":
+    main()
