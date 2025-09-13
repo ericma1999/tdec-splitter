@@ -13,9 +13,6 @@ from transformers import AutoTokenizer
 
 set_verbosity_warning()
 
-# -------------------------
-# Common schema for ALL splits
-# -------------------------
 COMMON_FEATURES = Features(
     {
         # TDEC-specific fields
@@ -171,17 +168,14 @@ def make_forget_splits(
                 f"Need {needed} items for disjoint splits but only have {n_items}."
             )
         for i in range(n_sets):
-            forget_sets.append(indices[i * k: (i + 1) * k])
+            forget_sets.append(indices[i * k : (i + 1) * k])
     else:
         for _ in range(n_sets):
             forget_sets.append(rng.sample(indices, k))
     return forget_sets
 
 
-# -------------------------
-# Main
-# -------------------------
-def main():
+if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument(
         "--tdec-prefix", type=Path, required=True, help="Path to TDEC train_prefix.npy"
@@ -334,7 +328,3 @@ def main():
     meta_path.write_text(json.dumps(meta, indent=2))
     print(f"✓ Done. Metadata saved to {meta_path.resolve()}")
     print(f"✓ Pushed to: {args.repo_id}")
-
-
-if __name__ == "__main__":
-    main()
